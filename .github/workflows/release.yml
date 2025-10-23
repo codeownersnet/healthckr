@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Create Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Fetch all history for changelog generation
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.3'
+
+      - name: Validate semver tag
+        id: validate_tag
+        run: |
+          TAG=${GITHUB_REF#refs/tags/}
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+
+          # Validate semver format (v1.2.3 or v1.2.3-beta.1)
+          if [[ ! $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]; then
+            echo "Error: Tag $TAG does not match semver format (vX.Y.Z or vX.Y.Z-prerelease)"
+            exit 1
+          fi
+
+          # Check if this is a pre-release
+          if [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+-(.+)$ ]]; then
+            echo "prerelease=true" >> $GITHUB_OUTPUT
+          else
+            echo "prerelease=false" >> $GITHUB_OUTPUT
+          fi
+
+          echo "Valid semver tag: $TAG"
+
+      - name: Run tests
+        run: make check
+
+      - name: Verify module
+        run: go mod verify
+
+      - name: Build module
+        run: make build
+
+      - name: Generate release notes
+        id: release_notes
+        run: |
+          TAG=${{ steps.validate_tag.outputs.tag }}
+
+          # Get the previous tag
+          PREV_TAG=$(git describe --tags --abbrev=0 $TAG^ 2>/dev/null || echo "")
+
+          if [ -z "$PREV_TAG" ]; then
+            echo "First release - generating notes from all commits"
+            COMMITS=$(git log --pretty=format:"- %s (%h)" $TAG)
+          else
+            echo "Generating notes from $PREV_TAG to $TAG"
+            COMMITS=$(git log --pretty=format:"- %s (%h)" $PREV_TAG..$TAG)
+          fi
+
+          # Create release notes
+          cat > release_notes.md <<EOF
+          ## Changes
+
+          $COMMITS
+
+          ## Installation
+
+          \`\`\`bash
+          go get github.com/codeownersnet/healthckr@$TAG
+          \`\`\`
+
+          ## Full Changelog
+
+          See all changes: https://github.com/\${{ github.repository }}/compare/$PREV_TAG...$TAG
+          EOF
+
+          echo "Release notes generated successfully"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.validate_tag.outputs.tag }}
+          name: Release ${{ steps.validate_tag.outputs.tag }}
+          body_path: release_notes.md
+          draft: false
+          prerelease: ${{ steps.validate_tag.outputs.prerelease }}
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
