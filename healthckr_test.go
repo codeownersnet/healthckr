@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// TestLivenessEndpoint tests the liveness probe endpoint
+// TestLivenessEndpoint tests the liveness probe endpoint.
 func TestLivenessEndpoint(t *testing.T) {
 	service := New()
 	service.setupHandlers()
@@ -22,6 +22,7 @@ func TestLivenessEndpoint(t *testing.T) {
 	service.handleLiveness(w, req)
 
 	resp := w.Result()
+	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
@@ -33,7 +34,7 @@ func TestLivenessEndpoint(t *testing.T) {
 	}
 }
 
-// TestStartupEndpointBeforeComplete tests startup probe before StartupComplete is called
+// TestStartupEndpointBeforeComplete tests startup probe before StartupComplete is called.
 func TestStartupEndpointBeforeComplete(t *testing.T) {
 	service := New()
 	service.setupHandlers()
@@ -44,6 +45,7 @@ func TestStartupEndpointBeforeComplete(t *testing.T) {
 	service.handleStartup(w, req)
 
 	resp := w.Result()
+	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 
 	if resp.StatusCode != http.StatusServiceUnavailable {
@@ -67,6 +69,7 @@ func TestStartupEndpointAfterComplete(t *testing.T) {
 	service.handleStartup(w, req)
 
 	resp := w.Result()
+	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
@@ -89,6 +92,7 @@ func TestReadinessEndpointNotStarted(t *testing.T) {
 	service.handleReadiness(w, req)
 
 	resp := w.Result()
+	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 
 	if resp.StatusCode != http.StatusServiceUnavailable {
@@ -112,6 +116,7 @@ func TestReadinessEndpointReady(t *testing.T) {
 	service.handleReadiness(w, req)
 
 	resp := w.Result()
+	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
@@ -140,6 +145,7 @@ func TestReadyProbeFailure(t *testing.T) {
 	service.handleReadiness(w, req)
 
 	resp := w.Result()
+	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Errorf("Expected status 503, got %d", resp.StatusCode)
@@ -170,6 +176,7 @@ func TestMultipleReadyProbes(t *testing.T) {
 	service.handleReadiness(w, req)
 
 	resp := w.Result()
+	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("Expected status 200, got %d", resp.StatusCode)
@@ -203,6 +210,7 @@ func TestMultipleReadyProbesOneFailure(t *testing.T) {
 	service.handleReadiness(w, req)
 
 	resp := w.Result()
+	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Errorf("Expected status 503, got %d", resp.StatusCode)
@@ -231,6 +239,7 @@ func TestHTTPMethodValidationGET(t *testing.T) {
 		}
 
 		resp := w.Result()
+		defer resp.Body.Close()
 		if resp.StatusCode == http.StatusMethodNotAllowed {
 			t.Errorf("GET should be allowed for %s", endpoint)
 		}
@@ -259,6 +268,7 @@ func TestHTTPMethodValidationHEAD(t *testing.T) {
 		}
 
 		resp := w.Result()
+		defer resp.Body.Close()
 		if resp.StatusCode == http.StatusMethodNotAllowed {
 			t.Errorf("HEAD should be allowed for %s", endpoint)
 		}
@@ -286,6 +296,7 @@ func TestHTTPMethodValidationPOST(t *testing.T) {
 		}
 
 		resp := w.Result()
+		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusMethodNotAllowed {
 			t.Errorf("Expected 405 Method Not Allowed for POST to %s, got %d", endpoint, resp.StatusCode)
 		}
@@ -324,24 +335,18 @@ func TestConcurrentProbeAccess(t *testing.T) {
 
 	var wg sync.WaitGroup
 
-	// Simulate concurrent probe additions (before server starts)
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			service.probesMu.Lock()
-			service.readyProbes = append(service.readyProbes, func() error { return nil })
-			service.probesMu.Unlock()
-		}()
+	// Simulate concurrent probe additions using the public API
+	for range 10 {
+		wg.Go(func() {
+			service.AddReadyProbe(func() error { return nil })
+		})
 	}
 
 	// Simulate concurrent IsReady calls
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 10 {
+		wg.Go(func() {
 			_ = service.IsReady()
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -501,7 +506,7 @@ func TestStartWithContext(t *testing.T) {
 	select {
 	case err := <-errChan:
 		if err != nil && err != http.ErrServerClosed {
-			t.Errorf("Unexpected error from Run: %v", err)
+			t.Errorf("Unexpected error from Start: %v", err)
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Error("Run did not return after context cancellation")
@@ -620,9 +625,7 @@ func TestConcurrentProbeAdditionAndExecution(t *testing.T) {
 	stopChan := make(chan bool)
 
 	// Continuously add probes in background
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for {
 			select {
 			case <-stopChan:
@@ -635,12 +638,10 @@ func TestConcurrentProbeAdditionAndExecution(t *testing.T) {
 				time.Sleep(5 * time.Millisecond)
 			}
 		}
-	}()
+	})
 
 	// Continuously execute IsReady checks
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for {
 			select {
 			case <-stopChan:
@@ -650,7 +651,7 @@ func TestConcurrentProbeAdditionAndExecution(t *testing.T) {
 				time.Sleep(2 * time.Millisecond)
 			}
 		}
-	}()
+	})
 
 	// Let it run for a bit
 	time.Sleep(100 * time.Millisecond)

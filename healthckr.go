@@ -37,10 +37,21 @@ package healthckr
 
 import (
 	"context"
+	"fmt"
+	"log"
 	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
+)
+
+// Preallocated response byte slices to avoid allocations on each request.
+var (
+	liveResponse       = []byte("LIVE")
+	readyResponse      = []byte("READY")
+	notReadyResponse   = []byte("NOT READY")
+	startedResponse    = []byte("STARTED")
+	notStartedResponse = []byte("NOT STARTED")
 )
 
 // Service provides Kubernetes-compatible health check endpoints for microservices.
@@ -60,12 +71,14 @@ type Service struct {
 	httpServer      *http.Server
 	shutdownTimeout time.Duration
 	setupOnce       sync.Once
+	probeTimeout    time.Duration // Timeout for individual probe execution
+	maxProbes       int           // Maximum number of readiness probes
 }
 
-// Option is a function type for configuring the Service
+// Option is a function type for configuring the Service.
 type Option func(*Service)
 
-// WithAddr sets the address for the health check server
+// WithAddr sets the address for the health check server.
 func WithAddr(addr string) Option {
 	return func(s *Service) {
 		if s.httpServer != nil {
@@ -74,7 +87,7 @@ func WithAddr(addr string) Option {
 	}
 }
 
-// WithServer allows you to provide a custom HTTP server instance to allow custom address and settings
+// WithServer allows you to provide a custom HTTP server instance to allow custom address and settings.
 func WithServer(srv *http.Server) Option {
 	return func(s *Service) {
 		if srv != nil {
@@ -83,7 +96,7 @@ func WithServer(srv *http.Server) Option {
 	}
 }
 
-// WithReadyProbe allows you to add custom readiness probes
+// WithReadyProbe allows you to add custom readiness probes.
 func WithReadyProbe(probe func() error) Option {
 	return func(s *Service) {
 		if probe != nil { // Don't allow nil probes
@@ -94,10 +107,31 @@ func WithReadyProbe(probe func() error) Option {
 	}
 }
 
-// WithShutdownTimeout sets the maximum time to wait for graceful shutdown
+// WithShutdownTimeout sets the maximum time to wait for graceful shutdown.
 func WithShutdownTimeout(timeout time.Duration) Option {
 	return func(s *Service) {
 		s.shutdownTimeout = timeout
+	}
+}
+
+// WithProbeTimeout sets the timeout for individual probe execution.
+// Default: 5 seconds.
+func WithProbeTimeout(timeout time.Duration) Option {
+	return func(s *Service) {
+		if timeout > 0 {
+			s.probeTimeout = timeout
+		}
+	}
+}
+
+// WithMaxProbes sets the maximum number of readiness probes allowed.
+// This prevents unbounded memory growth and excessive health check times.
+// Default: 25 probes.
+func WithMaxProbes(max int) Option {
+	return func(s *Service) {
+		if max > 0 {
+			s.maxProbes = max
+		}
 	}
 }
 
@@ -110,6 +144,27 @@ func WithShutdownTimeout(timeout time.Duration) Option {
 //   - WriteTimeout: 10s (limits response time)
 //   - IdleTimeout: 120s (keeps alive connections timeout)
 //   - MaxHeaderBytes: 1MB (limits header size)
+//
+// Example:
+//
+//	service := healthckr.New(
+//	    healthckr.WithAddr(":8081"),
+//	    healthckr.WithReadyProbe(checkDatabase),
+//	)
+//
+// New creates a new health check service with the given options.
+// By default, the service listens on :8081 and has no readiness probes.
+//
+// Default HTTP server timeouts follow security best practices:
+//   - ReadHeaderTimeout: 5s (protects against Slowloris attacks)
+//   - ReadTimeout: 10s (limits total request time)
+//   - WriteTimeout: 10s (limits response time)
+//   - IdleTimeout: 120s (keeps alive connections timeout)
+//   - MaxHeaderBytes: 1MB (limits header size)
+//
+// Default probe settings:
+//   - ProbeTimeout: 5s (timeout for each individual probe)
+//   - MaxProbes: 25 (maximum number of readiness probes to prevent unbounded growth)
 //
 // Example:
 //
@@ -135,6 +190,8 @@ func New(opts ...Option) *Service {
 		},
 		readyProbes:     make([]func() error, 0),
 		shutdownTimeout: 3 * time.Second,
+		probeTimeout:    5 * time.Second,
+		maxProbes:       25,
 	}
 
 	// Apply options
@@ -148,29 +205,54 @@ func New(opts ...Option) *Service {
 // AddReadyProbe adds a new readiness probe to the service.
 // This method is thread-safe and can be called at any time, even after the server has started.
 // The probe will be executed on the next readiness check.
+//
+// Note: The service has a maximum limit of 25 probes (configurable with WithMaxProbes).
+// Additional probes beyond the limit are silently ignored to prevent:
+//   - Unbounded memory growth from unlimited probe additions
+//   - Health check timeouts from excessive probe execution time
+//   - Kubernetes probe failures due to slow responses
 func (s *Service) AddReadyProbe(probe func() error) {
-	if probe != nil { // Don't allow nil probes
-		s.probesMu.Lock()
-		defer s.probesMu.Unlock()
-		s.readyProbes = append(s.readyProbes, probe)
+	if probe == nil { // Don't allow nil probes
+		return
 	}
+	s.probesMu.Lock()
+	defer s.probesMu.Unlock()
+	// Limit to prevent unbounded growth and excessive check times
+	if len(s.readyProbes) >= s.maxProbes {
+		return
+	}
+	s.readyProbes = append(s.readyProbes, probe)
 }
 
 // IsReady returns true if the service has started and all readiness probes pass.
 // This method is thread-safe and can be called concurrently.
-// It creates a copy of the probe slice to avoid blocking probe additions while executing probes.
+// It acquires a read lock to copy the probe slice, then releases the lock before
+// executing probes to allow concurrent additions.
 func (s *Service) IsReady() bool {
 	if !s.started.Load() {
 		return false
 	}
 
-	// Don't allow modifications while executing probes, this should be fine as the probes are usually added during startup only
+	// Copy probes under lock, then release before execution to minimize contention
 	s.probesMu.RLock()
-	defer s.probesMu.RUnlock()
+	probes := make([]func() error, len(s.readyProbes))
+	copy(probes, s.readyProbes)
+	s.probesMu.RUnlock()
 
-	// Execute all probes on the copy
-	for _, probe := range s.readyProbes {
-		if err := probe(); err != nil {
+	// Execute probes with timeout to prevent hanging
+	ctx, cancel := context.WithTimeout(context.Background(), s.probeTimeout)
+	defer cancel()
+
+	for _, probe := range probes {
+		done := make(chan error, 1)
+		go func(p func() error) { done <- p() }(probe)
+
+		select {
+		case err := <-done:
+			if err != nil {
+				return false
+			}
+		case <-ctx.Done():
 			return false
 		}
 	}
@@ -184,8 +266,8 @@ func (s *Service) StartupComplete() {
 	s.started.Store(true)
 }
 
-// setupHandlers configures the health check endpoints
-// This method is safe to call multiple times; handlers are only set up once
+// setupHandlers configures the health check endpoints.
+// This method is safe to call multiple times; handlers are only set up once.
 func (s *Service) setupHandlers() {
 	s.setupOnce.Do(func() {
 		healthMux := http.NewServeMux()
@@ -196,13 +278,18 @@ func (s *Service) setupHandlers() {
 	})
 }
 
-// StartAsync starts the health check server in a goroutine and returns immediately
-// Returns an error channel that will receive any startup errors
+// StartAsync starts the health check server in a goroutine and returns immediately.
+// Returns an error channel that will receive any startup errors.
+//
+// Note: The caller is responsible for shutting down the server by calling
+// Shutdown() when the service needs to stop. The returned error channel
+// only receives startup errors; http.ErrServerClosed is not considered an error.
 func (s *Service) StartAsync() <-chan error {
 	errChan := make(chan error, 1)
 	s.setupHandlers()
 
 	go func() {
+		defer close(errChan)
 		if err := s.httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			errChan <- err
 		}
@@ -211,13 +298,14 @@ func (s *Service) StartAsync() <-chan error {
 	return errChan
 }
 
-// Run starts the health check server and blocks until the context is cancelled
-// Handles graceful shutdown when context is done
+// Start starts the health check server and blocks until the context is cancelled.
+// Handles graceful shutdown when context is done.
 func (s *Service) Start(ctx context.Context) error {
 	s.setupHandlers()
 
 	errChan := make(chan error, 1)
 	go func() {
+		defer close(errChan)
 		if err := s.httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			errChan <- err
 		}
@@ -229,9 +317,12 @@ func (s *Service) Start(ctx context.Context) error {
 
 	select {
 	case err := <-errChan:
-		return err
+		return fmt.Errorf("health check server startup failed: %w", err)
 	case <-ctx.Done():
-		return s.Shutdown()
+		if err := s.Shutdown(); err != nil {
+			return fmt.Errorf("health check server shutdown failed: %w", err)
+		}
+		return nil
 	}
 }
 
@@ -243,7 +334,10 @@ func (s *Service) Shutdown() error {
 	s.started.Store(false)
 	ctx, cancel := context.WithTimeout(context.Background(), s.shutdownTimeout)
 	defer cancel()
-	return s.httpServer.Shutdown(ctx)
+	if err := s.httpServer.Shutdown(ctx); err != nil {
+		return fmt.Errorf("graceful shutdown failed: %w", err)
+	}
+	return nil
 }
 
 // handleStartup responds with the startup status of the service
@@ -257,11 +351,15 @@ func (s *Service) handleStartup(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	if s.started.Load() {
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("STARTED"))
+		if _, err := w.Write(startedResponse); err != nil {
+			log.Printf("WARN: health check write failed: %v", err)
+		}
 		return
 	}
 	w.WriteHeader(http.StatusServiceUnavailable)
-	_, _ = w.Write([]byte("NOT STARTED"))
+	if _, err := w.Write(notStartedResponse); err != nil {
+		log.Printf("WARN: health check write failed: %v", err)
+	}
 }
 
 // handleLiveness responds with the liveness status of the service
@@ -274,7 +372,9 @@ func (s *Service) handleLiveness(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte("LIVE"))
+	if _, err := w.Write(liveResponse); err != nil {
+		log.Printf("WARN: health check write failed: %v", err)
+	}
 }
 
 // handleReadiness responds with the readiness status of the service
@@ -289,9 +389,13 @@ func (s *Service) handleReadiness(w http.ResponseWriter, r *http.Request) {
 	// Check readiness state and respond accordingly
 	if s.IsReady() {
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("READY"))
+		if _, err := w.Write(readyResponse); err != nil {
+			log.Printf("WARN: health check write failed: %v", err)
+		}
 		return
 	}
 	w.WriteHeader(http.StatusServiceUnavailable)
-	_, _ = w.Write([]byte("NOT READY"))
+	if _, err := w.Write(notReadyResponse); err != nil {
+		log.Printf("WARN: health check write failed: %v", err)
+	}
 }
