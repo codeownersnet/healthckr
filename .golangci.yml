@@ -1,0 +1,81 @@
+# golangci-lint v2 configuration
+# Documentation: https://golangci-lint.run/usage/configuration/
+
+version: "2"
+
+run:
+  timeout: 5m
+  concurrency: 4
+  go: "1.26"
+
+output:
+  formats:
+    text:
+      path: stdout
+      colors: true
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - containedctx
+    - contextcheck
+    - errname
+    - gocritic
+    - godot
+    - gosec
+    - misspell
+    - nilerr
+    - noctx
+    - prealloc
+    - reassign
+    - revive
+    - rowserrcheck
+    - sqlclosecheck
+    - unconvert
+    - unparam
+    - wastedassign
+    - whitespace
+  disable:
+    # Disabled by default - can be noisy in tests
+    - errcheck
+    - ineffassign
+
+  exclusions:
+    # Exclude test files from certain linters
+    rules:
+      - linters:
+          - gosec
+          - dupl
+          - gocritic
+          - godot
+        path: _test\.go
+      - linters:
+          - govet
+        text: "fieldalignment"
+    # Standard exclusion patterns
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  exclusions:
+    paths:
+      - third_party$
+      - builtin$
+
+issues:
+  max-issues-per-linter: 50
+  max-same-issues: 3
+  new: false
+  # Excluding configuration per-path, per-linter, per-text and per-source
+  exclude-dirs:
+    - vendor
+    - .git
+  exclude-files:
+    - ".*\\.pb\\.go$"
+    - ".*_gen\\.go$"
