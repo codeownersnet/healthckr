@@ -15,14 +15,15 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0  # Fetch all history for changelog generation
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version: '1.26.5'
+          cache: false
 
       - name: Verify tag is on main branch
         run: |
@@ -108,7 +109,7 @@ jobs:
           echo "Release notes generated successfully"
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.validate_tag.outputs.tag }}
           name: Release ${{ steps.validate_tag.outputs.tag }}
