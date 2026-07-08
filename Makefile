@@ -1,6 +1,6 @@
 # Makefile for healthckr
 
-.PHONY: help test test-race test-coverage test-verbose fmt vet lint deps tidy build clean check-lint all
+.PHONY: help test test-race test-coverage test-verbose fmt fmt-check vet lint secure govulncheck deps tidy build clean update-deps verify check ci all
 
 # Default target
 .DEFAULT_GOAL := help
@@ -53,27 +53,42 @@ fmt:
 	$(GOFMT) ./...
 	@echo "Code formatted successfully"
 
+## fmt-check: Check formatting without modifying (CI-safe)
+fmt-check:
+	@echo "Checking formatting..."
+	@unformatted=$$(gofmt -l .); if [ -n "$$unformatted" ]; then \
+		echo "Files need formatting:"; echo "$$unformatted"; exit 1; \
+	fi
+	@echo "Formatting OK"
+
 ## vet: Run go vet
 vet:
 	@echo "Running go vet..."
 	$(GOVET) ./...
 	@echo "go vet passed"
 
-## lint: Run golangci-lint (requires golangci-lint to be installed)
+## lint: Run golangci-lint (uses installed binary; install separately)
 lint:
 	@echo "Running golangci-lint..."
-	go run github.com/golangci/golangci-lint/cmd/golangci-lint@latest run --fix ./...
+	golangci-lint run ./...
 	@echo "Linting passed"
 
-secure: 
-	@echo "Running gosec..."
-	@go run github.com/securego/gosec/v2/cmd/gosec@latest -quiet -exclude=G101,G104,G107,G201,G202,G203,G204,G501,G601,G602,G603,G104,G304,G401,G404,G505,G601,G602,G701,G702,G703,G114 -severity medium ./...
+## secure: Run gosec security scanner (via golangci-lint, which includes gosec)
+secure:
+	@echo "Running gosec (via golangci-lint)..."
+	golangci-lint run --enable-only gosec ./...
 	@echo "Security check completed"
+
+## govulncheck: Run govulncheck vulnerability scanner
+govulncheck:
+	@echo "Running govulncheck..."
+	@go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+	@echo "Vulnerability check completed"
 
 ## deps: Download dependencies
 deps:
 	@echo "Downloading dependencies..."
-	$(GOGET) -v ./...
+	$(GOMOD) download
 	@echo "Dependencies downloaded"
 
 ## tidy: Tidy go.mod and go.sum
@@ -114,8 +129,8 @@ check: fmt vet test-race
 	@echo ""
 	@echo "All checks passed! ✓"
 
-## ci: Run CI pipeline (fmt check, vet, lint, test with coverage)
-ci: vet test-coverage
+## ci: Run CI pipeline (fmt check, vet, lint, test with coverage, security)
+ci: fmt-check vet lint test-coverage secure govulncheck
 	@echo ""
 	@echo "CI pipeline completed successfully! ✓"
 

@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        go-version: ['1.25.3']
+        go-version: ['1.26.5']
 
     steps:
       - name: Checkout code
@@ -34,10 +34,8 @@ jobs:
       - name: Run go vet
         run: make vet
 
-      - name: Check formatting
-        run: |
-          make fmt
-          git diff --exit-code
+      - name: Check formatting (non-mutating)
+        run: make fmt-check
 
       - name: Verify module
         run: go mod verify
@@ -56,15 +54,15 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25.3'
+          go-version: '1.26.5'
 
       - name: Install golangci-lint
         run: |
-          curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $(go env GOPATH)/bin v1.62.2
+          curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $(go env GOPATH)/bin v2.10.1
           echo "$(go env GOPATH)/bin" >> $GITHUB_PATH
 
-      - name: Run linter
-        run: make lint
+      - name: Run linter (uses installed binary, no --fix)
+        run: golangci-lint run ./...
 
   coverage:
     name: Coverage
@@ -77,10 +75,19 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25.3'
+          go-version: '1.26.5'
 
       - name: Run tests with coverage
         run: make test-coverage
+
+      - name: Enforce coverage threshold (>= 95%)
+        run: |
+          COVERAGE=$(go tool cover -func=coverage.out | grep total | awk '{print $3}' | tr -d '%')
+          echo "Total coverage: ${COVERAGE}%"
+          if [ "$(echo "$COVERAGE < 95" | bc -l)" -eq 1 ]; then
+            echo "Coverage ${COVERAGE}% is below the 95% threshold"
+            exit 1
+          fi
 
       - name: Upload coverage to codecov (optional)
         uses: codecov/codecov-action@v4
@@ -88,3 +95,22 @@ jobs:
         with:
           file: ./coverage.out
           fail_ci_if_error: false
+
+  security:
+    name: Security (gosec + govulncheck)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.5'
+
+      - name: Run gosec
+        run: make secure
+
+      - name: Run govulncheck
+        run: make govulncheck
