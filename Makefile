@@ -67,16 +67,16 @@ vet:
 	$(GOVET) ./...
 	@echo "go vet passed"
 
-## lint: Run golangci-lint (uses installed binary; install separately)
+## lint: Run golangci-lint (uses go run; pinned version)
 lint:
 	@echo "Running golangci-lint..."
-	golangci-lint run ./...
+	@go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.10.1 run ./...
 	@echo "Linting passed"
 
 ## secure: Run gosec security scanner (via golangci-lint, which includes gosec)
 secure:
 	@echo "Running gosec (via golangci-lint)..."
-	golangci-lint run --enable-only gosec ./...
+	@go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.10.1 run --enable-only gosec ./...
 	@echo "Security check completed"
 
 ## govulncheck: Run govulncheck vulnerability scanner
