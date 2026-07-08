@@ -85,6 +85,7 @@ tidy:
 ## update-deps: Update all dependencies to latest versions
 update-deps:
 	@echo "Updating dependencies..."
+	$(GOGET) go@latest
 	$(GOGET) -u ./...
 	$(GOMOD) tidy
 	@echo "Dependencies updated"
