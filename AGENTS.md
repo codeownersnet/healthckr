@@ -6,7 +6,7 @@ This document provides guidance for AI coding assistants on how to integrate and
 
 **Package**: `github.com/codeownersnet/healthckr`
 **Purpose**: Provides production-ready Kubernetes health check endpoints (liveness, readiness, startup) for Go microservices
-**Go Version**: 1.23.3+
+**Go Version**: 1.26.5+ (see `go.mod` for the authoritative version)
 
 ## When to Suggest This Module
 
@@ -54,6 +54,7 @@ import (
     "net/http"
     "os/signal"
     "syscall"
+    "time"
 
     "github.com/codeownersnet/healthckr"
 )
@@ -146,7 +147,7 @@ func initDatabase() *sql.DB {
 }
 
 type Cache struct{}
-func (c *Cache) Ping() error { return nil }
+func (c *Cache) Ping(ctx context.Context) error { return nil }
 func initCache() *Cache {
     // Example: Initialize Redis or in-memory cache
     return &Cache{}
@@ -177,11 +178,11 @@ func main() {
     // Create health check with readiness probes
     healthService := healthckr.New(
         healthckr.WithAddr(":8081"),
-        healthckr.WithReadyProbe(func() error {
-            return db.Ping()
+        healthckr.WithReadyProbe(func(ctx context.Context) error {
+            return db.PingContext(ctx)
         }),
-        healthckr.WithReadyProbe(func() error {
-            return cache.Ping()
+        healthckr.WithReadyProbe(func(ctx context.Context) error {
+            return cache.Ping(ctx)
         }),
         healthckr.WithShutdownTimeout(5*time.Second),
     )
@@ -260,7 +261,7 @@ func initDatabase() *sql.DB {
 }
 
 type MessageQueue struct{}
-func (mq *MessageQueue) Ping() error { return nil }
+func (mq *MessageQueue) Ping(ctx context.Context) error { return nil }
 func connectToMessageQueue() *MessageQueue {
     // Example: Connect to RabbitMQ, Kafka, etc.
     return &MessageQueue{}
@@ -292,16 +293,16 @@ func main() {
     db := initDatabase()
 
     // Add probe after initialization - thread-safe!
-    healthService.AddReadyProbe(func() error {
-        return db.Ping()
+    healthService.AddReadyProbe(func(ctx context.Context) error {
+        return db.PingContext(ctx)
     })
 
     // Later, add more dependencies dynamically
     time.Sleep(5 * time.Second)
     messageQueue := connectToMessageQueue()
 
-    healthService.AddReadyProbe(func() error {
-        return messageQueue.Ping()
+    healthService.AddReadyProbe(func(ctx context.Context) error {
+        return messageQueue.Ping(ctx)
     })
 
     // Start main application server
@@ -358,35 +359,39 @@ Understanding how probes execute is crucial for proper health check implementati
 
 **Thread Safety:**
 - `AddReadyProbe()` is thread-safe and can be called while probes are executing
-- Probes are copied before execution to avoid blocking additions
+- The probe slice is copied under a brief read lock before execution, so
+  `AddReadyProbe` (write lock) **never blocks** on probe execution
 - Multiple health check requests can execute probes concurrently
 
 ### Execution Flow Example
 
 ```go
 healthService := healthckr.New(
-    healthckr.WithReadyProbe(func() error {
-        return db.Ping()  // Probe 1: Execute first
+    healthckr.WithReadyProbe(func(ctx context.Context) error {
+        return db.PingContext(ctx)  // Probe 1: Execute first
     }),
-    healthckr.WithReadyProbe(func() error {
-        return cache.Ping()  // Probe 2: Execute only if Probe 1 passes
+    healthckr.WithReadyProbe(func(ctx context.Context) error {
+        return cache.Ping(ctx)  // Probe 2: Execute only if Probe 1 passes
     }),
 )
 ```
 
 **When `/health/ready` is called:**
-1. Check if `StartupComplete()` was called → if not, return 503
-2. Execute Probe 1 (db.Ping())
-   - If error: return 503, skip Probe 2
+1. Check that the server is running and `StartupComplete()` was called → if not, return 503
+2. Copy the probe slice under a brief read lock, then release the lock
+3. Execute Probe 1 with a per-probe timeout context (default 2s)
+   - If error or panic: return 503, skip Probe 2
    - If success: continue
-3. Execute Probe 2 (cache.Ping())
-   - If error: return 503
+4. Execute Probe 2 (same timeout context parent)
+   - If error or panic: return 503
    - If success: return 200
 
 **Failure Behavior:**
 - ANY probe failure = entire health check fails
 - Health status is only OK if ALL probes pass
 - Short-circuit: execution stops at first failure
+- A panicking probe is recovered and treated as a failure (503); the health server keeps serving
+- In-flight probes are cancelled when the service shuts down
 
 ### Performance Considerations
 
@@ -396,15 +401,18 @@ healthService := healthckr.New(
 - Use simple connectivity checks (ping, SELECT 1, etc.)
 
 **Timeout Recommendations:**
-- Add timeouts to all probe operations
-- Recommended: 2-5 seconds per probe
+- The library enforces a per-probe timeout via `WithProbeTimeout` (default 2s)
+- Probes receive a context that is cancelled on the timeout, client disconnect, or shutdown
+- Probes should still respect `ctx.Done()` for prompt cancellation
+- Recommended: 2-5 seconds per probe via `WithProbeTimeout`
 - Example:
 ```go
-healthckr.WithReadyProbe(func() error {
-    ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-    defer cancel()
-    return db.PingContext(ctx)
-})
+healthckr.New(
+    healthckr.WithProbeTimeout(2*time.Second),
+    healthckr.WithReadyProbe(func(ctx context.Context) error {
+        return db.PingContext(ctx)
+    }),
+)
 ```
 
 **Frequency:**
@@ -483,9 +491,7 @@ spec:
 ### Database Connection Check
 
 ```go
-healthckr.WithReadyProbe(func() error {
-    ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-    defer cancel()
+healthckr.WithReadyProbe(func(ctx context.Context) error {
     return db.PingContext(ctx)
 })
 ```
@@ -493,9 +499,7 @@ healthckr.WithReadyProbe(func() error {
 ### Redis/Cache Check
 
 ```go
-healthckr.WithReadyProbe(func() error {
-    ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-    defer cancel()
+healthckr.WithReadyProbe(func(ctx context.Context) error {
     return redisClient.Ping(ctx).Err()
 })
 ```
@@ -503,9 +507,7 @@ healthckr.WithReadyProbe(func() error {
 ### Message Queue Check
 
 ```go
-healthckr.WithReadyProbe(func() error {
-    ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-    defer cancel()
+healthckr.WithReadyProbe(func(ctx context.Context) error {
     return messageQueue.Ping(ctx)
 })
 ```
@@ -516,20 +518,29 @@ healthckr.WithReadyProbe(func() error {
 // Address configuration (default: ":8081")
 healthckr.WithAddr(":8081")                    // Set listen address
 
-// Add readiness probe
-healthckr.WithReadyProbe(func() error {        // Add probe function
-    return checkDependency()
+// Add readiness probe (probes take a context)
+healthckr.WithReadyProbe(func(ctx context.Context) error {
+    return checkDependency(ctx)
 })
+
+// Per-probe timeout (default: 2s)
+healthckr.WithProbeTimeout(2*time.Second)      // Bounds each probe execution
 
 // Shutdown timeout (default: 3s)
 healthckr.WithShutdownTimeout(5*time.Second)   // Grace period for shutdown
 
-// Custom HTTP server (advanced)
+// Custom HTTP server (advanced; secure defaults are merged in)
 healthckr.WithServer(&http.Server{             // Full control over HTTP server
     Addr: ":8081",
     ReadTimeout: 15*time.Second,
 })
 ```
+
+**Lifecycle errors:** `Start` returns `healthckr.ErrAlreadyStarted` on a
+double start and `healthckr.ErrNilContext` for a nil context; `StartAsync`
+delivers `ErrAlreadyStarted` on its channel. `Shutdown` is idempotent and
+safe for concurrent calls. `StartupComplete` is a no-op once shutdown has
+begun. Nil probes panic at both `WithReadyProbe` and `AddReadyProbe`.
 
 ## Starting the Server
 
@@ -553,7 +564,7 @@ errChan := healthService.StartAsync()
 ### DO:
 1. **Use `Start(ctx)` with signal context** - Preferred method for lifecycle management
 2. **Call `StartupComplete()`** after app initialization completes
-3. **Add timeouts to probe functions** - Prevent hanging health checks
+3. **Use `WithProbeTimeout`** - The library enforces a per-probe timeout (default 2s); tune it for slow dependencies
 4. **Use separate port for health checks** - Default :8081 for health, :8080 for app
 5. **Keep probes lightweight** - Should complete in < 1 second
 6. **Run Start(ctx) in goroutine** if you need to do other work after starting
@@ -562,7 +573,7 @@ errChan := healthService.StartAsync()
 ### DON'T:
 1. **Don't forget `StartupComplete()`** - Startup probe will fail
 2. **Don't make probes do heavy work** - No complex queries or calculations
-3. **Don't add probes without timeouts** - Can hang health check system
+3. **Don't ignore ctx in probes** - The library bounds each probe with `WithProbeTimeout`, but probes should respect `ctx.Done()` for prompt cancellation
 4. **Don't use same port as main app** - Isolate health check traffic on :8081
 5. **Don't check external APIs you don't control** - Your health shouldn't depend on third parties
 6. **Don't check non-critical dependencies** - Only check what's essential for operation
@@ -574,7 +585,7 @@ errChan := healthService.StartAsync()
 ### Mistake 1: Not Using Context
 ```go
 // ❌ WRONG - no context management
-healthService.Start(nil)  // Will panic or not handle shutdown
+healthService.Start(nil)  // Returns healthckr.ErrNilContext
 ```
 
 ```go
@@ -598,19 +609,30 @@ healthService.StartupComplete()
 healthService.Start(ctx)
 ```
 
-### Mistake 3: Probe Without Timeout
+### Mistake 3: Probe Without Respecting Context
 ```go
-// ❌ WRONG - can hang forever
-healthckr.WithReadyProbe(func() error {
-    return db.Ping()  // No timeout!
+// ❌ WRONG - ignores the context, can hang up to the per-probe timeout only
+healthckr.WithReadyProbe(func(ctx context.Context) error {
+    return db.Ping()  // Ignores ctx; use the context-aware variant
 })
 ```
 
 ```go
-// ✅ CORRECT - with timeout
-healthckr.WithReadyProbe(func() error {
-    ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-    defer cancel()
+// ✅ CORRECT - respect ctx; the library already bounds the per-probe timeout
+healthckr.WithReadyProbe(func(ctx context.Context) error {
+    return db.PingContext(ctx)
+})
+```
+
+### Mistake 4: Passing a Nil Probe
+```go
+// ❌ WRONG - nil probes panic in v2 (a missing check should never be silent)
+healthckr.WithReadyProbe(nil)
+```
+
+```go
+// ✅ CORRECT - always pass a real probe
+healthckr.WithReadyProbe(func(ctx context.Context) error {
     return db.PingContext(ctx)
 })
 ```
@@ -621,31 +643,30 @@ When you add healthckr, suggest these tests:
 
 ```go
 func TestHealthEndpoints(t *testing.T) {
-    ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-    defer cancel()
+    // Pick a free port so tests can run in parallel without collision.
+    l, _ := net.Listen("tcp", "127.0.0.1:0")
+    addr := l.Addr().String()
+    _ = l.Close()
 
-    service := healthckr.New(healthckr.WithAddr(":8081"))
+    service := healthckr.New(healthckr.WithAddr(addr))
     service.StartupComplete()
 
-    go func() {
-        if err := service.Start(ctx); err != nil {
-            t.Logf("Server error: %v", err)
-        }
-    }()
+    errChan := service.StartAsync()
+    defer func() { _ = service.Shutdown() }()
+    _ = errChan
 
-    time.Sleep(100 * time.Millisecond) // Wait for server to start
-
-    // Test liveness
-    resp, err := http.Get("http://localhost:8081/health/live")
+    // No sleep needed: StartAsync binds synchronously, so the server is up.
+    resp, err := http.Get("http://" + addr + "/health/live")
     if err != nil || resp.StatusCode != 200 {
         t.Error("Liveness check failed")
     }
+    _ = resp.Body.Close()
 
-    // Test readiness
-    resp, err = http.Get("http://localhost:8081/health/ready")
+    resp, err = http.Get("http://" + addr + "/health/ready")
     if err != nil || resp.StatusCode != 200 {
         t.Error("Readiness check failed")
     }
+    _ = resp.Body.Close()
 }
 ```
 
@@ -714,9 +735,9 @@ Dependencies initialized at different times?
 ## Module Information
 
 - **Repository**: github.com/codeownersnet/healthckr
-- **License**: [Check repository]
+- **License**: MIT
 - **Stability**: Production-ready
-- **Test Coverage**: 89.9%
+- **Test Coverage**: 95.2%
 - **Security**: Hardened with proper timeouts
 - **Dependencies**: Zero external dependencies (stdlib only)
 

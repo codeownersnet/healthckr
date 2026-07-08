@@ -3,12 +3,12 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/codeownersnet/healthckr.svg)](https://pkg.go.dev/github.com/codeownersnet/healthckr)
 [![Go Report Card](https://goreportcard.com/badge/github.com/codeownersnet/healthckr)](https://goreportcard.com/report/github.com/codeownersnet/healthckr)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Go Version](https://img.shields.io/badge/Go-%3E%3D%201.23-blue.svg)](https://golang.org/doc/devel/release.html)
-[![Coverage](https://img.shields.io/badge/coverage-96.3%25-brightgreen.svg)](https://github.com/codeownersnet/healthckr)
+[![Go Version](https://img.shields.io/badge/Go-%3E%3D%201.26-blue.svg)](https://golang.org/doc/devel/release.html)
+[![Coverage](https://img.shields.io/badge/coverage-95.2%25-brightgreen.svg)](https://github.com/codeownersnet/healthckr)
 
 **Production-ready Kubernetes health checks for Go microservices.** Zero dependencies. Thread-safe. Battle-tested.
 
-healthckr provides drop-in health check endpoints that follow Kubernetes best practices. With 96.3% test coverage, zero external dependencies, and security-conscious defaults, it's designed for production workloads from day one.
+healthckr provides drop-in health check endpoints that follow Kubernetes best practices. With 95.2% test coverage, zero external dependencies, and security-conscious defaults, it's designed for production workloads from day one.
 
 ---
 
@@ -19,7 +19,7 @@ healthckr provides drop-in health check endpoints that follow Kubernetes best pr
 - 🧵 **Thread-Safe** - Safe for concurrent use with proper locking patterns
 - ⚡ **Dynamic Probes** - Add health checks at runtime, even after server starts
 - 🛡️ **Security Hardened** - Protects against Slowloris and other common attacks
-- ✅ **Battle-Tested** - 96.3% test coverage with race detector
+- ✅ **Battle-Tested** - 95.2% test coverage with race detector
 - 🚀 **Production Ready** - Used in real-world Kubernetes deployments
 - 📦 **Simple API** - Idiomatic Go with functional options pattern
 
@@ -37,7 +37,7 @@ Most Go developers implement health checks from scratch or use heavyweight frame
 |---------|-----------|--------------|-----------------|
 | **Setup Time** | < 5 minutes | Hours | Hours |
 | **Dependencies** | 0 (stdlib only) | 0-5 | 10-50+ |
-| **Test Coverage** | 96.3% | Varies | Varies |
+| **Test Coverage** | 95.2% | Varies | Varies |
 | **Thread Safety** | ✅ Built-in | ⚠️ Manual | ✅ Usually |
 | **K8s Best Practices** | ✅ Enforced | ⚠️ Manual | ⚠️ Depends |
 | **Dynamic Probes** | ✅ Yes | ⚠️ Complex | ❌ Usually no |
@@ -91,11 +91,11 @@ func main() {
     // Health server runs on :8081 (separate from your app on :8080)
     healthService := healthckr.New(
         healthckr.WithAddr(":8081"),
-        healthckr.WithReadyProbe(func() error {
+        healthckr.WithReadyProbe(func(ctx context.Context) error {
             // This probe checks if database is reachable
             // Returns error if database is down -> pod marked "not ready"
-            ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-            defer cancel()
+            // The ctx is cancelled on per-probe timeout (default 2s), client
+            // disconnect, or shutdown. Respect ctx.Done().
             return db.PingContext(ctx)
         }),
         healthckr.WithShutdownTimeout(5*time.Second),
@@ -174,8 +174,8 @@ func main() {
     redisClient := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
 
     // ⚡ Add Redis probe dynamically - thread-safe!
-    healthService.AddReadyProbe(func() error {
-        return redisClient.Ping(context.Background()).Err()
+    healthService.AddReadyProbe(func(ctx context.Context) error {
+        return redisClient.Ping(ctx).Err()
     })
     log.Println("✓ Redis probe registered")
 
@@ -186,9 +186,7 @@ func main() {
     db, _ := sql.Open("postgres", "postgresql://localhost/mydb")
 
     // ⚡ Add database probe after Redis is already running
-    healthService.AddReadyProbe(func() error {
-        ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-        defer cancel()
+    healthService.AddReadyProbe(func(ctx context.Context) error {
         return db.PingContext(ctx)
     })
     log.Println("✓ Database probe registered")
@@ -233,7 +231,7 @@ func main() {
     // Create health check service on :8081
     healthService := healthckr.New(
         healthckr.WithAddr(":8081"),
-        healthckr.WithReadyProbe(func() error {
+        healthckr.WithReadyProbe(func(ctx context.Context) error {
             // Add your readiness checks here
             return nil
         }),
@@ -424,8 +422,9 @@ service := healthckr.New(
 | Option | Description | Example |
 |--------|-------------|---------|
 | `WithAddr(addr string)` | Set server address | `WithAddr(":9000")` |
-| `WithReadyProbe(func() error)` | Add readiness probe | `WithReadyProbe(db.Ping)` |
-| `WithServer(*http.Server)` | Use custom HTTP server | `WithServer(customServer)` |
+| `WithReadyProbe(func(context.Context) error)` | Add readiness probe | `WithReadyProbe(db.Ping)` |
+| `WithProbeTimeout(duration)` | Set per-probe timeout (default 2s) | `WithProbeTimeout(2*time.Second)` |
+| `WithServer(*http.Server)` | Use custom HTTP server (secure defaults merged) | `WithServer(customServer)` |
 | `WithShutdownTimeout(duration)` | Set graceful shutdown timeout | `WithShutdownTimeout(5*time.Second)` |
 
 ### Core Methods
@@ -447,16 +446,22 @@ if err := service.Start(ctx); err != nil {
 
 #### `StartAsync() <-chan error`
 
-Starts the server in a goroutine and returns immediately. Returns an error channel for startup errors.
+Starts the server in a goroutine and returns immediately. Because the bind is
+synchronous, any bind error (e.g. port in use) is already on the channel by
+the time the call returns. There is **no positive success signal**: read the
+channel with a blocking receive to catch bind/serve errors. For most use
+cases, prefer `Start(ctx)` instead.
 
 ```go
 errChan := service.StartAsync()
-// Do other initialization...
+// The server is already bound here. To catch a later serve error:
 select {
 case err := <-errChan:
-    log.Fatalf("Startup error: %v", err)
-default:
-    // Server started successfully
+    if err != nil && err != http.ErrServerClosed {
+        log.Fatalf("server error: %v", err)
+    }
+case <-ctx.Done():
+    _ = service.Shutdown()
 }
 ```
 
@@ -471,13 +476,13 @@ time.Sleep(2 * time.Second)
 service.StartupComplete() // Now /health/startup returns 200 OK
 ```
 
-#### `AddReadyProbe(probe func() error)`
+#### `AddReadyProbe(probe func(context.Context) error)`
 
-Adds a readiness probe. **Thread-safe** - can be called anytime, even after server starts.
+Adds a readiness probe. **Thread-safe** - can be called anytime, even after server starts. A nil probe panics.
 
 ```go
 // Add probe after server is running
-service.AddReadyProbe(func() error {
+service.AddReadyProbe(func(ctx context.Context) error {
     return redis.Ping(ctx).Err()
 })
 ```
@@ -485,10 +490,12 @@ service.AddReadyProbe(func() error {
 **Probe function:**
 - Return `nil` if healthy
 - Return `error` if not ready
+- Respect `ctx.Done()` (cancelled on per-probe timeout, client disconnect, or shutdown)
+- A panicking probe is recovered and treated as a failure (503)
 
 #### `IsReady() bool`
 
-Checks if service is ready. Returns `true` if startup complete and all probes pass.
+Checks if service is ready. Returns `true` only if the server is running, `StartupComplete` was called, and all probes pass.
 
 ```go
 if service.IsReady() {
@@ -508,7 +515,7 @@ if err := service.Shutdown(); err != nil {
 
 ### Health Check Endpoints
 
-All endpoints support `GET` and `HEAD` methods. Other methods return `405 Method Not Allowed`.
+All endpoints support `GET` and `HEAD` methods. Other methods return `405 Method Not Allowed` with an `Allow: GET, HEAD` header. All responses set `Cache-Control: no-store, no-cache, must-revalidate` and `X-Content-Type-Options: nosniff`.
 
 | Endpoint | Purpose | Success Status | Failure Status |
 |----------|---------|----------------|----------------|
@@ -523,9 +530,47 @@ All endpoints support `GET` and `HEAD` methods. Other methods return `405 Method
 
 ---
 
+## Migration to v2
+
+v2 is a breaking change. The primary migration step is updating the probe
+signature to accept a `context.Context`:
+
+```go
+// v1
+healthckr.WithReadyProbe(func() error {
+    return db.Ping()
+})
+
+// v2
+healthckr.WithReadyProbe(func(ctx context.Context) error {
+    return db.PingContext(ctx) // the library already enforces a per-probe timeout
+})
+```
+
+Other changes to be aware of when upgrading:
+
+- **Nil probes panic**: `WithReadyProbe(nil)` and `AddReadyProbe(nil)` now panic
+  instead of silently no-oping. Remove any nil-probe calls.
+- **`Start`/`StartAsync` lifecycle**: a double start now returns/sends
+  `healthckr.ErrAlreadyStarted`; `Start(nil)` returns `healthckr.ErrNilContext`.
+  `Shutdown` is idempotent.
+- **`StartupComplete` after shutdown is a no-op**: it can no longer revive a
+  stopped service.
+- **`IsReady` requires the server to be running**: it returns false unless
+  `Start`/`StartAsync` has bound the listener and `StartupComplete` was called.
+- **`WithServer` merges secure defaults**: a custom `*http.Server` with
+  zero-valued timeouts now has safe defaults filled in (overrides preserved).
+- **405 responses** now include the `Allow: GET, HEAD` header, and health
+  responses include `Cache-Control` and `X-Content-Type-Options` headers.
+- **New option**: `WithProbeTimeout` (default 2s) bounds each probe.
+
+See [CHANGELOG.md](CHANGELOG.md) for the full list of fixes.
+
+---
+
 ## Requirements
 
-- Go 1.23.3 or later
+- Go 1.26.5 or later (see `go.mod` for the authoritative version)
 
 ## Development
 
@@ -559,7 +604,7 @@ make update-deps
 # Run all checks (fmt, vet, test-race)
 make check
 
-# Run CI pipeline (vet, test-coverage)
+# Run CI pipeline (fmt-check, vet, lint, test-coverage, security)
 make ci
 
 # View all available commands
@@ -613,7 +658,7 @@ MaxHeaderBytes:    1MB  // Maximum header size
 
 ### Test Coverage
 
-- **96.3% statement coverage** with comprehensive test suite
+- **95.2% statement coverage** with comprehensive test suite
 - **Race detector clean** - all tests pass with `-race` flag
 - **Edge cases covered**: startup races, concurrent probes, failures, shutdowns
 - **Real concurrency tests**: specifically designed to catch race conditions
@@ -659,8 +704,8 @@ kill -9 <PID>
 
 **Solution:** Add logging to your probes to debug:
 ```go
-healthService.AddReadyProbe(func() error {
-    err := db.Ping()
+healthService.AddReadyProbe(func(ctx context.Context) error {
+    err := db.PingContext(ctx)
     if err != nil {
         log.Printf("Database probe failed: %v", err)
     }
@@ -693,8 +738,10 @@ healthckr uses minimal memory. If you see leaks:
 ```go
 import _ "net/http/pprof"
 
+// WARNING: never expose pprof on an unauthenticated public port in production.
+// Bind to localhost or place behind authentication.
 go func() {
-    log.Println(http.ListenAndServe(":6060", nil))
+    log.Println(http.ListenAndServe("localhost:6060", nil))
 }()
 ```
 
